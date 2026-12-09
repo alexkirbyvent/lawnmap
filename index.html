@@ -158,6 +158,12 @@ const ORTHO = SVC + '/Imagery/Orthoimagery_Latest/ImageServer';
 const INFRARED = [[SVC + '/Imagery/Orthoimagery_Latest_CIR/ImageServer', ''], [SVC + '/Imagery/Orthoimagery_2020_2023_4band_analysis/ImageServer', '3,0,1']];
 // USDA summer photo (leaf-on), read as [near-infrared, red, green]; two mirrors of the same imagery
 const NAIP = ['https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPPlus/ImageServer', 'https://imagery.nationalmap.gov/arcgis/rest/services/USGSNAIPImagery/ImageServer'];
+// Backups for when the State's server is down or locked (it has been): the app must keep working without it.
+const ESRI_IMG = 'https://services.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer';          // aerial photo (colour only)
+const ESRI_TILES = 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}';
+const TIGER = 'https://tigerweb.geo.census.gov/arcgis/rest/services/TIGERweb/Transportation/MapServer';     // Census street centerlines
+const TIGER_LAYERS = [2, 6, 8];   // primary, secondary and local roads
+const EST_HALF_FT = 150;          // with no property-line source up, the lot is estimated inside a square this far each way from the address
 const SQFT_PER_M2 = 10.7639104;
 const FT = 0.3048;
 const PAD_FT = 60;         // imagery margin around the parcel
@@ -189,6 +195,8 @@ const zoneColor = id => ZCOL[(id - 1) % ZCOL.length];
 
 // ---------- map ----------
 const map = L.map('map', { maxZoom: 22, zoomSnap: 0.5 }).setView([35.9, -78.6], 10);
+// two photo layers: Esri's underneath, the State's sharper one on top. When the State's tiles fail, Esri's show through.
+L.tileLayer(ESRI_TILES, { maxZoom: 22, maxNativeZoom: 19, attribution: 'Esri, Maxar' }).addTo(map);
 L.tileLayer(TILES, { maxZoom: 22, maxNativeZoom: 20, attribution: 'Imagery &amp; parcels: NC OneMap' }).addTo(map);
 
 const ExportTiles = L.TileLayer.extend({
@@ -227,9 +235,9 @@ async function getJSON(url, timeoutMs = 30000) {
   } catch (e) { throw e.name === 'AbortError' ? new Error('The map server took too long to answer.') : e; }
   finally { clearTimeout(timer); }
 }
-async function fetchPixels(service, bandIds, timeoutMs = 45000, attempts = 2) {
+async function fetchPixels(service, bandIds, timeoutMs = 45000, attempts = 2, op = 'exportImage') {
   const g = S.G;
-  const url = `${service}/exportImage?bbox=${g.xmin},${g.ymin},${g.xmax},${g.ymax}&bboxSR=3857&imageSR=3857&size=${g.w},${g.h}` +
+  const url = `${service}/${op}?bbox=${g.xmin},${g.ymin},${g.xmax},${g.ymax}&bboxSR=3857&imageSR=3857&size=${g.w},${g.h}` +
     `${bandIds ? '&bandIds=' + bandIds : ''}&format=png&f=image`;
   let blob = null, lastErr = null;
   for (let attempt = 0; attempt < attempts && !blob; attempt++) {   // the state server is occasionally slow; retry once
@@ -332,20 +340,66 @@ function findParcel(ll) {   // ask the fast county service and the statewide one
     .then(f => ({ attrs: { parno: f.attributes.PIN_NUM, siteadd: f.attributes.SITE_ADDRESS, scity: f.attributes.CITY_DECODE, cntyname: 'Wake' }, rings: f.geometry.rings }));
   const state = getJSON(`${PARCELS}/query?${pt}&outFields=parno,siteadd,scity,cntyname,gisacres`, 45000).then(first)
     .then(f => ({ attrs: f.attributes, rings: f.geometry.rings }));
-  return Promise.any([wake, state]).catch(() => null);
+  // (both failing with "none" means there is no parcel at that spot; anything else means a source is down)
+  return Promise.any([wake, state]).catch(e => ((e && e.errors) || []).some(x => !x || x.message !== 'none') ? { down: true } : null);
+}
+// No property-line source answered: stand in a square around the address. Once the buildings and streets are in,
+// estimateLot() trims it to this house's share of the ground.
+function standInLot(ll) {
+  const dLat = EST_HALF_FT * FT / 111320, dLng = dLat / Math.cos(ll.lat * Math.PI / 180);
+  return { attrs: { parno: '', siteadd: '', scity: '', cntyname: '', est: true },
+    rings: [[[ll.lng - dLng, ll.lat - dLat], [ll.lng + dLng, ll.lat - dLat], [ll.lng + dLng, ll.lat + dLat], [ll.lng - dLng, ll.lat + dLat], [ll.lng - dLng, ll.lat - dLat]]] };
+}
+// The estimated lot: ground nearer this house than any other house, within reach of it, on this side of the street.
+function estimateLot() {
+  const { w, h, ppf } = S.G, n = w * h, base = S.inParcel0 || (S.inParcel0 = S.inParcel.slice()), px = pxAreaSqft();
+  const c = toPx(L.latLng(S.parcel.pt[0], S.parcel.pt[1])), cx = Math.max(0, Math.min(w - 1, Math.round(c[0]))), cy = Math.max(0, Math.min(h - 1, Math.round(c[1])));
+  let own = null; const others = new Uint8Array(n);
+  if (S.bld) {   // the house = the building of house size nearest the address point
+    const list = []; let best = null, bd = 1e9;
+    blobs(S.bld, w, h, 1, (p, cnt) => { let d = 1e9; for (let k = 0; k < p.length; k += 3) { const i = p[k], dd = Math.hypot(i % w - cx, Math.floor(i / w) - cy); if (dd < d) d = dd; } list.push({ p, cnt }); if (cnt * px >= 300 && d < bd) { bd = d; best = p; } });
+    if (best && bd <= 80 * ppf) { own = new Uint8Array(n); for (const i of best) own[i] = 1; for (const o of list) if (o.p !== best && o.cnt * px >= 500) for (const i of o.p) others[i] = 1; }
+  }
+  const lot = new Uint8Array(n);
+  if (own) { const dOwn = distMap(own, w, h).d, dOth = distMap(others, w, h).d, R = (EST_HALF_FT + 20) * ppf; for (let i = 0; i < n; i++) lot[i] = base[i] && dOwn[i] <= R && dOwn[i] <= dOth[i] ? 1 : 0; }
+  else { const R = 90 * ppf; for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++) lot[i] = base[i] && Math.hypot(x - cx, y - cy) <= R ? 1 : 0; }
+  if (S.roads && S.roads.length) {   // streets are walls
+    const cv = document.createElement('canvas'); cv.width = w; cv.height = h; const x = cv.getContext('2d'); x.lineWidth = Math.max(3, Math.round(4 * ppf)); x.strokeStyle = '#000';
+    for (const path of S.roads) { x.beginPath(); path.forEach((p, k) => k ? x.lineTo(p[0], p[1]) : x.moveTo(p[0], p[1])); x.stroke(); }
+    const d = x.getImageData(0, 0, w, h).data; for (let i = 0; i < n; i++) if (d[i * 4 + 3] > 60) lot[i] = 0;
+  }
+  // keep the piece the house (or the address point) stands on
+  let seed = -1; if (own) { for (let i = 0; i < n && seed < 0; i++) if (own[i] && lot[i]) seed = i; }
+  if (seed < 0 && lot[cy * w + cx]) seed = cy * w + cx;
+  let keep = null; blobs(lot, w, h, 1, p => { if (seed >= 0 ? p.includes(seed) : (!keep || p.length > keep.length)) keep = p; });
+  const out = new Uint8Array(n); if (keep) for (const i of keep) out[i] = 1;
+  S.inParcel = out;
+  // draw its edge (dashed: it is an estimate)
+  let loop = null; for (const pts of traceLoops(out, w, h)) if (!loop || pts.length > loop.length) loop = pts;
+  if (loop) {
+    const N = loop.length / 2, kp = new Uint8Array(N + 1); let far = 0, fd = 0;
+    for (let i = 1; i < N; i++) { const dd = (loop[2 * i] - loop[0]) ** 2 + (loop[2 * i + 1] - loop[1]) ** 2; if (dd > fd) { fd = dd; far = i; } }
+    loop.push(loop[0], loop[1]); kp[0] = kp[far] = kp[N] = 1; simplify(loop, 0, far, 2, kp); simplify(loop, far, N, 2, kp);
+    const g = S.G, lls = []; for (let i = 0; i < N; i++) if (kp[i]) lls.push(CRS.unproject(L.point(g.xmin + loop[2 * i] * g.res, g.ymax - loop[2 * i + 1] * g.res)));
+    parcelLine.setLatLngs([lls]);
+  }
+  parcelLine.setStyle({ dashArray: '8 6' });
 }
 async function loadParcelAt(ll, label) {
   busy('Finding property line…');
   map.setView(ll, Math.max(map.getZoom(), 19));
-  const p = await findParcel(ll);
+  let p = await findParcel(ll);
+  if (p && p.down) p = standInLot(ll);
   if (!p) { armPick(true); return status('No property found at that spot. Click the property on the map.', true); }
   const a = p.attrs;
   const site = [a.siteadd, a.scity].filter(v => v && String(v).trim()).join(', ');
-  await openParcel({ attrs: a, rings: p.rings, label: label || site || ('Parcel ' + a.parno), pt: [ll.lat, ll.lng] });
+  await openParcel({ attrs: a, rings: p.rings, label: label || site || (a.parno ? 'Parcel ' + a.parno : 'Estimated lot'), pt: [ll.lat, ll.lng] });
 }
 
 async function openParcel(parcel, saved) {
-  S.parcel = parcel; S.undo = []; if (out.mode) cancelOutline();
+  parcel.est = !!(parcel.attrs && parcel.attrs.est);   // no property-line source was up: the lot is an estimate
+  S.parcel = parcel; S.undo = []; S.inParcel0 = null; if (out.mode) cancelOutline();
+  parcelLine.setStyle({ dashArray: null });
   S.prob = S.imperv = S.front = S.roads = S.bld =S.dark = S.shadeVeg = S.hard = S.summer = S.canopy = S.hilite = null; S.edited = false;
   S.zones = saved && saved.zones ? saved.zones.map(z => ({ id: z.id, name: z.name, on: z.on !== false })) : defaultZones();
   S.zone = S.zones[0].id;
@@ -404,9 +458,12 @@ async function openParcel(parcel, saved) {
   const g = S.G, m = 60 / cos, toGrid = p => [(p[0] - g.xmin) / g.res, (g.ymax - p[1]) / g.res];
   const env = d => `geometry=${g.xmin - d},${g.ymin - d},${g.xmax + d},${g.ymax + d}&geometryType=esriGeometryEnvelope&inSR=3857&spatialRel=esriSpatialRelIntersects&outSR=3857&returnGeometry=true&f=json`;
   // street centerlines within ~60 m, used to tell the front yard from the back
+  const paths = j => (j.features || []).flatMap(f => (f.geometry && f.geometry.paths) || []);
+  const censusRoads = () => Promise.all(TIGER_LAYERS.map(id => getJSON(`${TIGER}/${id}/query?${env(m)}&outFields=NAME`, 20000).then(paths).catch(() => [])))
+    .then(l => { const p = l.flat(); return p.length ? p.map(path => path.map(toGrid)) : null; });
   const roadsP = getJSON(`${ROADS}/query?${env(m)}&outFields=OBJECTID`, 40000)
-    .then(j => (j.features || []).flatMap(f => (f.geometry && f.geometry.paths) || []).map(path => path.map(toGrid)))
-    .catch(() => null);
+    .then(j => paths(j).map(path => path.map(toGrid)))
+    .catch(censusRoads).catch(() => null);
   // building footprints, cut out of the lawn and used to locate the house
   const bldP = Promise.all(BUILDINGS.map(u => getJSON(`${u}/query?${env(0)}&outFields=OBJECTID`, 12000)
     .then(j => (j.features || []).flatMap(f => (f.geometry && f.geometry.rings) || [])).catch(() => [])))
@@ -424,7 +481,9 @@ async function openParcel(parcel, saved) {
     // (the summer photo is served from two federal mirrors; one of them is often very slow, so ask both and take the first good answer)
     const summerFrom = svc => fetchPixels(svc, '3,0,1', 30000, 2).then(px => { if (!covered(px)) throw new Error('empty'); return px; });
     const cirP = fetchInfrared().catch(() => null), sumP = Promise.any(NAIP.map(summerFrom)).catch(() => null);
-    const rgb = await fetchPixels(ORTHO, '');
+    let rgb = null; S.backupPhoto = false;
+    try { rgb = await fetchPixels(ORTHO, ''); if (!covered(rgb)) rgb = null; } catch (e) { rgb = null; }
+    if (!rgb) { rgb = await fetchPixels(ESRI_IMG, '', 45000, 2, 'export'); S.backupPhoto = true; }   // the State's photo is unavailable: use Esri's
     if (S.parcel !== parcel) return;
     if (!covered(rgb)) throw new Error('no aerial imagery covers this spot.');
     // Nothing is shown until the summer photo is in (or has clearly failed): a first guess without it marks woods
@@ -437,13 +496,15 @@ async function openParcel(parcel, saved) {
     classify();
     const [roads, bld] = await Promise.all([soon(roadsP), soon(bldP)]);
     if (S.parcel !== parcel) return;
-    const apply = (r, b) => { if (b !== LATE) S.bld = b ? alignBuildings(b) : b; if (r !== LATE && r) { S.roads = r; S.front = findFront(r); } buildZones(); };
+    const apply = (r, b) => { if (b !== LATE) S.bld = b ? alignBuildings(b) : b; if (r !== LATE && r) S.roads = r; if (parcel.est) estimateLot(); if (r !== LATE && r) S.front = findFront(r); buildZones(); };
     apply(roads, bld);
     if (saved) status('Loaded saved measurement.');
     else {
       detect(); S.edited = false;
-      if (S.summer) status(DONE);
-      else status('Done, but the summer photo would not load, so woods, dirt drives and bare ground may be marked. Search again in a minute.', true);
+      if (parcel.est) status('Done. Property lines are unavailable right now, so the dashed lot edge is an estimate: check the lawn along it.', true);
+      else if (!S.summer) status('Done, but the summer photo would not load, so woods, dirt drives and bare ground may be marked. Search again in a minute.', true);
+      else if (S.backupPhoto) status('Done, on the backup aerial photo (the State\'s is unavailable right now). Check the outline before you save.');
+      else status(DONE);
     }
     if (roads === LATE || bld === LATE) Promise.all([roadsP, bldP]).then(([r, b]) => {   // street / building data arrived late
       if (S.parcel !== parcel) return;
@@ -1145,7 +1206,7 @@ function detect() {
   // onto this lot's lawn: it is closed off (it does not carry on past the band) and no one else's building stands
   // near it. A neighbour's own yard fails (b) on both counts, so on an ordinary subdivision lot the line still holds.
   const frontAcc = new Uint8Array(n);
-  if (BEYOND && bySummer) {
+  if (BEYOND && bySummer && !(S.parcel && S.parcel.est)) {   // (an estimated lot has no real line to go beyond)
     const D = BEYOND[0] * ppf, { d, s } = distMap(inP, w, h), roads = S.roads, reach = inP.slice(), front = new Uint8Array(n), srcRd = new Map();
     const rd = (x, y) => { let b = 1e9; for (const path of roads) for (let k = 0; k + 1 < path.length; k++) { const [ax, ay] = path[k], [bx, by] = path[k + 1], dx = bx - ax, dy = by - ay, L2 = dx * dx + dy * dy, t = L2 ? Math.max(0, Math.min(1, ((x - ax) * dx + (y - ay) * dy) / L2)) : 0, q = Math.hypot(ax + t * dx - x, ay + t * dy - y); if (q < b) b = q; } return b; };
     for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++) {
